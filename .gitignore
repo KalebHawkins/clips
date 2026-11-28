@@ -1,0 +1,6 @@
+*.exe
+sep/.venv/
+.work/
+shorts/
+*.mp4
+*.wav
