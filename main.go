@@ -7,241 +7,176 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
-	"strings"
 )
 
+// command is one subcommand. run parses its own flags from args.
+type command struct {
+	name    string
+	args    string // shown after the name in usage
+	summary string
+	run     func(ctx context.Context, args []string) error
+}
+
+func commands() []command {
+	return []command{
+		{"plan", "[flags]", "scan clips, merge overlaps, cut freezes, write plan.json", runPlan},
+		{"render", "[flags]", "render shorts from plan.json", runRender},
+		{"separate", "[flags] <clip names...>", "run Demucs on a few clips and write previews", runSeparate},
+		{"gaps", "[flags]", "list clips with recording freezes", runGaps},
+	}
+}
+
 func main() {
-	if len(os.Args) < 2 {
-		usage()
-	}
-	// The uv project for Demucs lives in ./sep next to the binary, or in the
-	// current directory when using `go run`.
-	exe, _ := os.Executable()
-	defSep := filepath.Join(filepath.Dir(exe), "sep")
-	if _, err := os.Stat(defSep); err != nil {
-		defSep, _ = filepath.Abs("sep")
-	}
-
-	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
-	src := fs.String("src", `D:\GalleryFortnite`, "folder containing the clips")
-	work := fs.String("work", "", `cache folder (default <src>\.work)`)
-	outDir := fs.String("out", "", `output folder (default <src>\shorts)`)
-	model := fs.String("model", "htdemucs_ft", "demucs model (htdemucs_ft, htdemucs, mdx_extra, ...)")
-	sepProj := fs.String("sep", defSep, "uv project containing demucs")
-	parse := func() {
-		fs.Parse(os.Args[2:])
-		if *work == "" {
-			*work = filepath.Join(*src, ".work")
-		}
-		if *outDir == "" {
-			*outDir = filepath.Join(*src, "shorts")
-		}
-	}
-
-	var err error
-	switch os.Args[1] {
-	case "plan":
-		kw := fs.String("keywords", "double,triple,multi,win", "keep clips whose label contains any of these")
-		per := fs.Int("per", 3, "segments per short")
-		minScore := fs.Float64("minscore", 0.6, "minimum audio correlation to treat clips as overlapping")
-		parse()
-		err = cmdPlan(*src, *work, strings.Split(*kw, ","), *per, *minScore)
-	case "gaps":
-		min := fs.Float64("min", 0.25, "report freezes longer than this many seconds")
-		parse()
-		err = cmdGaps(*src, *min)
-	case "separate":
-		parse()
-		err = cmdSeparate(*src, separator{work: *work, sepProj: *sepProj, model: *model}, *outDir, fs.Args())
-	case "render":
-		date := fs.String("date", "", "only render this date (yyyy-MM-dd)")
-		only := fs.String("only", "", "only render this short name, e.g. 2026-11-06_part01")
-		novoice := fs.Bool("novoice", true, "replace audio with Demucs voice-removed stem")
-		layout := fs.String("layout", "crop", "crop (centre of the frame fills the screen), zoom (centre half at 2x over a blurred background) or blur (whole frame over a blurred background)")
-		parse()
-		if *layout != "crop" && *layout != "zoom" && *layout != "blur" {
-			err = fmt.Errorf("-layout must be crop, zoom or blur, got %q", *layout)
-			break
-		}
-		var sep *separator
-		if *novoice {
-			sep = &separator{work: *work, sepProj: *sepProj, model: *model}
-		}
-		err = cmdRender(*work, *outDir, *date, *only, *layout, sep)
-	default:
-		usage()
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := realMain(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage: clips plan|gaps|separate|render [flags]  (use -h after a command for flags)")
-	os.Exit(2)
-}
-
-func cmdPlan(src, work string, keywords []string, per int, minScore float64) error {
-	clips, skipped, err := scanClips(src, keywords)
-	if err != nil {
-		return err
+// realMain runs one command and returns the process exit code.
+func realMain(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return 2
 	}
-	for _, s := range skipped {
-		fmt.Println("skip:", s)
+	switch args[0] {
+	case "-h", "-help", "--help", "help":
+		usage(os.Stdout)
+		return 0
 	}
-	fmt.Printf("%d clips kept, %d skipped\n", len(clips), len(skipped))
-	for i := range clips {
-		if clips[i].Duration, err = probeDuration(clips[i].Path); err != nil {
-			return err
+	for _, c := range commands() {
+		if c.name != args[0] {
+			continue
 		}
-		if clips[i].Gaps, err = findGaps(clips[i].Path, 0.25); err != nil {
-			return err
-		}
-	}
-
-	byDate := map[string][]Clip{}
-	var dates []string
-	for _, c := range clips {
-		if _, ok := byDate[c.Date()]; !ok {
-			dates = append(dates, c.Date())
-		}
-		byDate[c.Date()] = append(byDate[c.Date()], c)
-	}
-
-	var shorts []Short
-	for _, d := range dates {
-		fmt.Printf("\n== %s (%d clips)\n", d, len(byDate[d]))
-		segs := buildSegments(byDate[d], minScore, func(f string, a ...any) { fmt.Printf(f+"\n", a...) })
-		for i := range segs {
-			segs[i] = cutFreezes(segs[i], 2.5)
-		}
-		for _, s := range chunk(d, segs, per) {
-			fmt.Printf("  %s  %5.1fs\n", s.Name, s.Length())
-			for _, g := range s.Segments {
-				fmt.Printf("     %-22s %5.1fs  ", g.Labels(), g.Length())
-				for i, p := range g.Pieces {
-					if i > 0 {
-						fmt.Print(" + ")
-					}
-					fmt.Printf("%s [%.2f-%.2f]", p.Clip.Saved.Format("15:04:05"), p.From, p.To)
-				}
-				for _, sm := range g.Seams {
-					fmt.Printf("  (merged, match %.2f)", sm.Score)
-				}
-				fmt.Println()
+		err := c.run(ctx, args[1:])
+		var ue usageError
+		switch {
+		case err == nil, errors.Is(err, flag.ErrHelp):
+			return 0
+		case errors.As(err, &ue):
+			if ue.msg != "" {
+				fmt.Fprintln(os.Stderr, ue.msg)
 			}
-			shorts = append(shorts, s)
+			return 2
+		case errors.Is(err, context.Canceled):
+			fmt.Fprintln(os.Stderr, "interrupted")
+			return 130
+		default:
+			fmt.Fprintln(os.Stderr, "error:", err)
+			return 1
 		}
 	}
-
-	if err := os.MkdirAll(work, 0o755); err != nil {
-		return err
-	}
-	b, _ := json.MarshalIndent(shorts, "", "  ")
-	p := filepath.Join(work, "plan.json")
-	fmt.Printf("\n%d shorts -> %s\n", len(shorts), p)
-	return os.WriteFile(p, b, 0o644)
+	fmt.Fprintf(os.Stderr, "unknown command %q\n", args[0])
+	usage(os.Stderr)
+	return 2
 }
 
-func cmdGaps(src string, min float64) error {
-	clips, _, err := scanClips(src, nil)
-	if err != nil {
-		return err
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "usage: clips <command> [flags]")
+	for _, c := range commands() {
+		fmt.Fprintf(w, "  %-34s %s\n", c.name+" "+c.args, c.summary)
 	}
-	bad := 0
-	for _, c := range clips {
-		gaps, err := findGaps(c.Path, min)
-		if err != nil {
-			return err
-		}
-		if len(gaps) > 0 {
-			bad++
-			fmt.Printf("%s:", c.Base())
-			for _, g := range gaps {
-				fmt.Printf("  %.2fs freeze @ %.2fs", g.Len, g.At)
-			}
-			fmt.Println()
-		}
-	}
-	fmt.Printf("%d of %d clips have freezes > %.2fs\n", bad, len(clips), min)
-	return nil
+	fmt.Fprintln(w, "use -h after a command for its flags")
 }
 
-func cmdSeparate(src string, sep separator, outDir string, names []string) error {
-	if len(names) == 0 {
-		return fmt.Errorf("give one or more clip file names (or unique parts of them)")
-	}
-	all, _, err := scanClips(src, nil) // nil = no label filter
-	if err != nil {
-		return err
-	}
-	var picked []Clip
-	for _, n := range names {
-		var hits []Clip
-		for _, c := range all {
-			if strings.Contains(filepath.Base(c.Path), n) {
-				hits = append(hits, c)
-			}
-		}
-		if len(hits) != 1 {
-			return fmt.Errorf("%q matches %d clips", n, len(hits))
-		}
-		picked = append(picked, hits[0])
-	}
-	if err := sep.ensure(picked); err != nil {
-		return err
-	}
-	dir := filepath.Join(outDir, "septest")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	for _, c := range picked {
-		out, err := sep.preview(c, dir)
-		if err != nil {
-			return err
-		}
-		fmt.Println("preview:", out)
-	}
-	return nil
+// usageError is a mistake on the command line (exit code 2). msg is empty
+// when the flag package has already printed the problem.
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func newFlagSet(name string) *flag.FlagSet {
+	return flag.NewFlagSet("clips "+name, flag.ContinueOnError)
 }
 
-func cmdRender(work, outDir, date, only, layout string, sep *separator) error {
-	b, err := os.ReadFile(filepath.Join(work, "plan.json"))
+// parseFlags parses args. The flag package prints any problem itself.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	err := fs.Parse(args)
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return usageError{}
+}
+
+// dirs are the folders the commands work in.
+type dirs struct{ src, work, out string }
+
+// addDirs registers -src, and -work and -out if the command uses them.
+// Call resolve after parsing.
+func addDirs(fs *flag.FlagSet, work, out bool) *dirs {
+	d := &dirs{}
+	fs.StringVar(&d.src, "src", `D:\GalleryFortnite`, "folder containing the clips")
+	if work {
+		fs.StringVar(&d.work, "work", "", `cache folder (default <src>\.work)`)
+	}
+	if out {
+		fs.StringVar(&d.out, "out", "", `output folder (default <src>\shorts)`)
+	}
+	return d
+}
+
+func (d *dirs) resolve() {
+	if d.work == "" {
+		d.work = filepath.Join(d.src, ".work")
+	}
+	if d.out == "" {
+		d.out = filepath.Join(d.src, "shorts")
+	}
+}
+
+// sepOpts are the Demucs flags.
+type sepOpts struct{ proj, model string }
+
+func addSep(fs *flag.FlagSet) *sepOpts {
+	o := &sepOpts{}
+	fs.StringVar(&o.model, "model", "htdemucs_ft", "demucs model (htdemucs_ft, htdemucs, mdx_extra, ...)")
+	fs.StringVar(&o.proj, "sep", defaultSepProject(), "uv project containing demucs")
+	return o
+}
+
+func (o *sepOpts) separator(d *dirs) *separator {
+	return &separator{work: d.work, sepProj: o.proj, model: o.model}
+}
+
+// defaultSepProject finds the uv project for Demucs: ./sep next to the
+// binary, or in the current directory when using `go run`.
+func defaultSepProject() string {
+	if exe, err := os.Executable(); err == nil {
+		p := filepath.Join(filepath.Dir(exe), "sep")
+		if ok, _ := exists(p); ok {
+			return p
+		}
+	}
+	if p, err := filepath.Abs("sep"); err == nil {
+		return p
+	}
+	return "sep"
+}
+
+func planPath(work string) string { return filepath.Join(work, "plan.json") }
+
+func readPlan(work string) ([]Short, error) {
+	b, err := os.ReadFile(planPath(work))
 	if err != nil {
-		return fmt.Errorf("run `clips plan` first: %w", err)
+		return nil, fmt.Errorf("run `clips plan` first: %w", err)
 	}
 	var shorts []Short
 	if err := json.Unmarshal(b, &shorts); err != nil {
-		return err
+		return nil, fmt.Errorf("%s: %w", planPath(work), err)
 	}
-	for _, s := range shorts {
-		if (date != "" && s.Date != date) || (only != "" && s.Name != only) {
-			continue
-		}
-		if sep != nil {
-			var cs []Clip
-			for _, g := range s.Segments {
-				cs = append(cs, clipsOf(g.Pieces)...)
-			}
-			if err := sep.ensure(cs); err != nil {
-				return err
-			}
-		}
-		dir := filepath.Join(outDir, s.Date)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-		out := filepath.Join(dir, s.Name+".mp4")
-		fmt.Printf("render %s (%.1fs)\n", out, s.Length())
-		if err := renderShort(s, out, layout, sep); err != nil {
-			return err
-		}
-	}
-	return nil
+	return shorts, nil
+}
+
+// wanted reports whether a short passes the -date and -only filters.
+func wanted(s Short, date, only string) bool {
+	return (date == "" || s.Date == date) && (only == "" || s.Name == only)
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -31,8 +32,9 @@ func secs(s float64) time.Duration { return time.Duration(s * float64(time.Secon
 // Fortnite 2026.11.06 - 21.06.55.67.Triple Elimination.DVR.mp4
 var nameRE = regexp.MustCompile(`^Fortnite (\d{4})\.(\d{2})\.(\d{2}) - (\d{2})\.(\d{2})\.(\d{2})\.(\d+)\.(.+?)\.DVR\.mp4$`)
 
-// scanClips lists clips in dir whose label contains one of the keywords.
-// Files that don't match are reported in skipped; nothing is deleted.
+// scanClips lists clips in dir whose label contains one of the keywords
+// (nil keywords keeps every label). Files that don't match are reported in
+// skipped; nothing is deleted.
 func scanClips(dir string, keywords []string) (kept []Clip, skipped []string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -49,7 +51,7 @@ func scanClips(dir string, keywords []string) (kept []Clip, skipped []string, er
 		}
 		n := make([]int, 6)
 		for i := range n {
-			n[i], _ = strconv.Atoi(m[i+1])
+			n[i], _ = strconv.Atoi(m[i+1]) // nameRE only lets digits through
 		}
 		kept = append(kept, Clip{
 			Path:  filepath.Join(dir, e.Name()),
@@ -72,6 +74,26 @@ func hasKeyword(label string, keywords []string) bool {
 		}
 	}
 	return false
+}
+
+// splitKeywords parses a comma-separated keyword list, trimming spaces and
+// dropping empty entries. An empty list returns nil, which keeps every clip.
+func splitKeywords(s string) []string {
+	var out []string
+	for _, k := range strings.Split(s, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// firstWord returns the first whitespace-separated word of s, or "" if there is none.
+func firstWord(s string) string {
+	if f := strings.Fields(s); len(f) > 0 {
+		return f[0]
+	}
+	return ""
 }
 
 // Piece is a span [From, To) of one clip, in seconds of that clip's own timeline.
@@ -104,7 +126,7 @@ func (s Segment) Length() float64 {
 func (s Segment) Labels() string {
 	var l []string
 	for _, c := range uniqueClips(clipsOf(s.Pieces)) {
-		l = append(l, strings.Fields(c.Label)[0])
+		l = append(l, firstWord(c.Label))
 	}
 	return strings.Join(l, "+")
 }
@@ -124,9 +146,56 @@ func (s Short) Length() float64 {
 	return t
 }
 
+// Pieces returns every piece of the short in playback order.
+func (s Short) Pieces() []Piece {
+	var out []Piece
+	for _, g := range s.Segments {
+		out = append(out, g.Pieces...)
+	}
+	return out
+}
+
+func clipsOf(ps []Piece) []Clip {
+	var out []Clip
+	for _, p := range ps {
+		out = append(out, p.Clip)
+	}
+	return out
+}
+
+func uniqueClips(clips []Clip) []Clip {
+	seen := map[string]bool{}
+	var out []Clip
+	for _, c := range clips {
+		if !seen[c.Path] {
+			seen[c.Path] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// groupByDate splits clips by day, keeping the order in which days first appear.
+func groupByDate(clips []Clip) (dates []string, byDate map[string][]Clip) {
+	byDate = map[string][]Clip{}
+	for _, c := range clips {
+		d := c.Date()
+		if _, ok := byDate[d]; !ok {
+			dates = append(dates, d)
+		}
+		byDate[d] = append(byDate[d], c)
+	}
+	return dates, byDate
+}
+
+// alignFunc finds where clip b's footage begins inside clip a. See alignClips.
+type alignFunc func(ctx context.Context, a, b Clip, approx float64) (offset, score float64, err error)
+
 // buildSegments walks one day's clips in order and merges neighbours whose
 // footage overlaps. The earlier clip is cut where the later one begins.
-func buildSegments(clips []Clip, minScore float64, logf func(string, ...any)) []Segment {
+// A failed alignment is logged and the clips are kept separate; the only
+// error returned is ctx being cancelled.
+func buildSegments(ctx context.Context, clips []Clip, minScore float64, align alignFunc, logf func(string, ...any)) ([]Segment, error) {
 	var segs []Segment
 	for i, c := range clips {
 		if i > 0 {
@@ -134,7 +203,10 @@ func buildSegments(clips []Clip, minScore float64, logf func(string, ...any)) []
 			// Filename times are only to the second, so allow a little slack.
 			approx := c.Start().Sub(prev.Start()).Seconds()
 			if approx < prev.Duration+1.0 {
-				off, score, err := alignClips(prev, c, approx)
+				off, score, err := align(ctx, prev, c, approx)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				switch {
 				case err != nil:
 					logf("  align %s -> %s failed: %v (treating as separate)", prev.Base(), c.Base(), err)
@@ -160,7 +232,7 @@ func buildSegments(clips []Clip, minScore float64, logf func(string, ...any)) []
 		}
 		segs = append(segs, Segment{Pieces: []Piece{{Clip: c, From: 0, To: c.Duration}}})
 	}
-	return segs
+	return segs, nil
 }
 
 // cutFreezes removes recording freezes from a segment. A freeze near the
@@ -197,6 +269,20 @@ func cutFreezes(seg Segment, edgeMax float64) Segment {
 	return seg
 }
 
+// cutAllFreezes applies cutFreezes to every segment and drops segments that
+// have nothing left, which would otherwise render as an empty video.
+func cutAllFreezes(segs []Segment, edgeMax float64) []Segment {
+	var out []Segment
+	for _, s := range segs {
+		if s = cutFreezes(s, edgeMax); len(s.Pieces) > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// chunk groups a day's segments into shorts of per segments each.
+// per must be at least 1.
 func chunk(date string, segs []Segment, per int) []Short {
 	var out []Short
 	for i := 0; i < len(segs); i += per {
@@ -211,5 +297,5 @@ func chunk(date string, segs []Segment, per int) []Short {
 }
 
 func shortName(c Clip) string {
-	return c.Saved.Format("15:04:05") + " " + strings.Fields(c.Label)[0]
+	return c.Saved.Format("15:04:05") + " " + firstWord(c.Label)
 }

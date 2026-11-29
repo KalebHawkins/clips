@@ -87,12 +87,12 @@ Demucs results are cached per clip in `<src>\.work\sep`, so each clip is only se
 
 ### Flags
 
-All commands take `-src`, `-work` (default `<src>\.work`), `-out` (default `<src>\shorts`), `-sep` and `-model`.
+Every command takes `-src`. Commands that use the cache take `-work` (default `<src>\.work`): `plan`, `render`, `separate`. Commands that read or write videos take `-out` (default `<src>\shorts`): `render`, `separate`. `render` and `separate` take `-sep` and `-model`. A command rejects flags it does not use, and `-h` after any command lists its flags.
 
 | Flag | Command | Default | Meaning |
 |---|---|---|---|
 | `-keywords` | plan | `double,triple,multi,win` | Keep clips whose label contains any of these words. Other clips are ignored, not deleted. |
-| `-per` | plan | `3` | Kills per video. A merged overlap counts as one. |
+| `-per` | plan | `3` | Kills per video, at least 1. A merged overlap counts as one. |
 | `-minscore` | plan | `0.6` | Audio match needed before two clips are merged |
 | `-date` | render | all | Only render this day (`yyyy-MM-dd`) |
 | `-only` | render | | Only render this one video |
@@ -100,6 +100,8 @@ All commands take `-src`, `-work` (default `<src>\.work`), `-out` (default `<src
 | `-layout` | render | `crop` | `crop` fills the screen with the centre of the frame and cuts off the HUD at the edges. `zoom` shows the centre half of the frame at twice the `blur` size over a blurred background. `blur` shows the whole frame over a blurred background. |
 | `-model` | render, separate | `htdemucs_ft` | Demucs model. `htdemucs` is faster. |
 | `-min` | gaps | `0.25` | Report freezes longer than this many seconds |
+
+Press Ctrl+C to stop any command. It stops ffmpeg and Demucs as well. Videos, cached audio and `plan.json` are written under a temporary `.part` name and renamed when complete, so a stopped run leaves no half-written file under a real name.
 
 ## How it works
 
@@ -118,14 +120,18 @@ Each video is one ffmpeg filter graph. Every piece is trimmed and converted to 6
 ## Files
 
 ```
-main.go       commands and flags
-clips.go      file name parsing, filtering, overlap merging, freeze cuts, chunking
-align.go      audio decoding and cross-correlation
-gaps.go       freeze detection
-render.go     ffmpeg filter graph
-separate.go   Demucs calls through uv
-sep/          uv project for Demucs
+main.go                   command table, shared flags
+cmd_*.go                  one file per command: its flags and what it does
+clips.go                  file name parsing, filtering, overlap merging, freeze cuts, chunking
+align.go                  audio decoding and cross-correlation
+gaps.go                   freeze detection
+render.go                 ffmpeg filter graph
+separate.go               Demucs calls through uv
+exec.go                   running ffmpeg and uv, cancelling them, atomic file writes
+sep/                      uv project for Demucs
 ```
+
+Run the tests with `go test ./...`. They need no clips or GPU.
 
 ## License
 
