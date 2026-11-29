@@ -3,7 +3,7 @@
 //	clips plan                       scan, filter, group by date, merge overlaps, chunk -> plan.json
 //	clips gaps                       list clips with recording freezes
 //	clips separate <clip names...>   run Demucs on a few clips and write preview mp4s to listen to
-//	clips render [-date D] [-novoice] render shorts from plan.json
+//	clips render [-date D] [-novoice] [-layout L] render shorts from plan.json
 package main
 
 import (
@@ -62,12 +62,17 @@ func main() {
 		date := fs.String("date", "", "only render this date (yyyy-MM-dd)")
 		only := fs.String("only", "", "only render this short name, e.g. 2026-11-06_part01")
 		novoice := fs.Bool("novoice", true, "replace audio with Demucs voice-removed stem")
+		layout := fs.String("layout", "crop", "crop (centre of the frame fills the screen), zoom (centre half at 2x over a blurred background) or blur (whole frame over a blurred background)")
 		parse()
+		if *layout != "crop" && *layout != "zoom" && *layout != "blur" {
+			err = fmt.Errorf("-layout must be crop, zoom or blur, got %q", *layout)
+			break
+		}
 		var sep *separator
 		if *novoice {
 			sep = &separator{work: *work, sepProj: *sepProj, model: *model}
 		}
-		err = cmdRender(*work, *outDir, *date, *only, sep)
+		err = cmdRender(*work, *outDir, *date, *only, *layout, sep)
 	default:
 		usage()
 	}
@@ -206,7 +211,7 @@ func cmdSeparate(src string, sep separator, outDir string, names []string) error
 	return nil
 }
 
-func cmdRender(work, outDir, date, only string, sep *separator) error {
+func cmdRender(work, outDir, date, only, layout string, sep *separator) error {
 	b, err := os.ReadFile(filepath.Join(work, "plan.json"))
 	if err != nil {
 		return fmt.Errorf("run `clips plan` first: %w", err)
@@ -234,7 +239,7 @@ func cmdRender(work, outDir, date, only string, sep *separator) error {
 		}
 		out := filepath.Join(dir, s.Name+".mp4")
 		fmt.Printf("render %s (%.1fs)\n", out, s.Length())
-		if err := renderShort(s, out, sep); err != nil {
+		if err := renderShort(s, out, layout, sep); err != nil {
 			return err
 		}
 	}

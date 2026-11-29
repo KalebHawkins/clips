@@ -97,6 +97,7 @@ All commands take `-src`, `-work` (default `<src>\.work`), `-out` (default `<src
 | `-date` | render | all | Only render this day (`yyyy-MM-dd`) |
 | `-only` | render | | Only render this one video |
 | `-novoice` | render | `true` | Replace the audio with the Demucs voice-removed version |
+| `-layout` | render | `crop` | `crop` fills the screen with the centre of the frame and cuts off the HUD at the edges. `zoom` shows the centre half of the frame at twice the `blur` size over a blurred background. `blur` shows the whole frame over a blurred background. |
 | `-model` | render, separate | `htdemucs_ft` | Demucs model. `htdemucs` is faster. |
 | `-min` | gaps | `0.25` | Report freezes longer than this many seconds |
 
